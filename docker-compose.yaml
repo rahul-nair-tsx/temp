@@ -1,0 +1,116 @@
+version: "3.8"
+ 
+volumes:
+  dependency-track:
+  pgdata:
+  trivy-cache:
+ 
+services:
+  postgres:
+    image: postgres:15
+    container_name: dtrack-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    # modest tuning for larger loads (adjust to host RAM)
+    command: >
+      postgres -c max_connections=300
+               -c shared_buffers=4GB
+               -c effective_cache_size=12GB
+               -c maintenance_work_mem=1GB
+               -c work_mem=64MB
+               -c wal_buffers=32MB
+               -c wal_compression=on
+               -c checkpoint_completion_target=0.9
+               -c autovacuum_vacuum_scale_factor=0.02
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+ 
+  dtrack-apiserver:
+    image: dependencytrack/apiserver:latest
+    container_name: dtrack-apiserver
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ALPINE_DATABASE_MODE: external
+      ALPINE_DATABASE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB}
+      ALPINE_DATABASE_DRIVER: org.postgresql.Driver
+      ALPINE_DATABASE_USERNAME: ${POSTGRES_USER}
+      ALPINE_DATABASE_PASSWORD: ${POSTGRES_PASSWORD}
+
+      ALPINE_DATABASE_POOL_ENABLED: "true"
+      ALPINE_DATABASE_POOL_MAX_SIZE: "${DB_POOL_MAX_SIZE}"
+      ALPINE_DATABASE_POOL_MIN_IDLE: "${DB_POOL_MIN_IDLE}"
+      ALPINE_DATABASE_POOL_IDLE_TIMEOUT: "${DB_POOL_IDLE_TIMEOUT_MS}"
+      ALPINE_DATABASE_POOL_MAX_LIFETIME: "${DB_POOL_MAX_LIFETIME_MS}"
+
+      ALPINE_WORKER_THREADS: "0"
+      ALPINE_WORKER_THREAD_MULTIPLIER: "${WORKER_THREAD_MULTIPLIER}"
+      ALPINE_DATANUCLEUS_CACHE_LEVEL2_TYPE: "${DATANUCLEUS_L2_CACHE}"
+
+      EXTRA_JAVA_OPTIONS: >-
+        -Xms${JAVA_XMS} -Xmx${JAVA_XMX}
+        -XX:MaxGCPauseMillis=200
+        -XX:+AlwaysPreTouch
+        -Dfile.encoding=UTF-8
+
+      ALPINE_METRICS_ENABLED: "true"
+      REPO_META_ANALYZER_CACHESTAMPEDEBLOCKER_ENABLED: "true"
+      REPO_META_ANALYZER_CACHESTAMPEDEBLOCKER_LOCK_BUCKETS: "1000"
+      REPO_META_ANALYZER_CACHESTAMPEDEBLOCKER_MAX_ATTEMPTS: "10"
+
+    # NOTE: deploy.resources only enforced with `--compatibility`
+    deploy:
+      resources:
+        limits:
+          memory: 16384m
+        reservations:
+          memory: 12288m
+      restart_policy:
+        condition: on-failure
+
+    ports:
+      - "${APISERVER_PORT}:8080"
+
+    volumes:
+      - dependency-track:/data
+
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/api/version"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+
+    restart: unless-stopped 
+  dtrack-frontend:
+    image: dependencytrack/frontend:latest
+    container_name: dtrack-frontend
+    depends_on:
+      - dtrack-apiserver
+    environment:
+      API_BASE_URL: ${PUBLIC_API_BASE_URL}
+    ports:
+      - "${FRONTEND_PORT}:8080"
+    restart: unless-stopped
+  trivy:
+    image: aquasec/trivy:latest
+    container_name: dtrack-trivy
+    command: ["server", "--listen", ":7777", "--token", "${TRIVY_TOKEN}"]
+    volumes:
+      - trivy-cache:/root/.cache/trivy
+    ports:
+      - "${TRIVY_PORT}:7777"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:7777/"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
